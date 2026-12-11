@@ -1,0 +1,478 @@
+package com.autivrtel.app.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.autivrtel.app.call.CallController
+import com.autivrtel.app.call.CallSessionService
+import com.autivrtel.app.session.SessionBus
+
+/**
+ * V0 copilot screen: the user places the call, the app listens to the IVR
+ * through the microphone and tells the user which key to press. It never
+ * sends DTMF on its own yet.
+ */
+@Composable
+fun AutoIvrScreen() {
+    val context = LocalContext.current
+    val state by SessionBus.state.collectAsState()
+
+    var phone by rememberSaveable { mutableStateOf("") }
+    var goalsText by rememberSaveable { mutableStateOf("查话费 → 转人工") }
+    var baseUrl by rememberSaveable { mutableStateOf("http://192.168.1.100:8765") }
+    var manualText by rememberSaveable { mutableStateOf("") }
+    var permissionsOk by remember { mutableStateOf(hasCallPermissions(context)) }
+    var pendingStart by remember { mutableStateOf(false) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        permissionsOk = hasCallPermissions(context)
+        if (permissionsOk && pendingStart) {
+            pendingStart = false
+            beginCall(context, phone, goalsText, baseUrl)
+        }
+    }
+
+    val sessionVisible = state.running || state.callId != null
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "AutoIVRTel",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "帮你听 IVR、提示按键、盯到人工或结果出来再叫你。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (sessionVisible) {
+            SessionPanel(
+                state = state,
+                manualText = manualText,
+                onManualTextChange = { manualText = it },
+                onSendText = {
+                    if (manualText.isNotBlank()) {
+                        sendManualText(context, manualText)
+                        manualText = ""
+                    }
+                },
+                onStop = { stopSession(context) },
+                onBackToSetup = {
+                    SessionBus.clear()
+                    manualText = ""
+                },
+            )
+        } else {
+            SetupPanel(
+                phone = phone,
+                onPhoneChange = { phone = it },
+                goalsText = goalsText,
+                onGoalsChange = { goalsText = it },
+                baseUrl = baseUrl,
+                onBaseUrlChange = { baseUrl = it },
+                permissionsOk = permissionsOk,
+                onRequestPermissions = { permissionLauncher.launch(requiredPermissions()) },
+                onStart = {
+                    val cleanPhone = phone.trim()
+                    val cleanGoals = splitGoals(goalsText)
+                    if (cleanPhone.isEmpty() || cleanGoals.isEmpty() || baseUrl.isBlank()) {
+                        return@SetupPanel
+                    }
+                    if (permissionsOk) {
+                        beginCall(context, phone, goalsText, baseUrl)
+                    } else {
+                        pendingStart = true
+                        permissionLauncher.launch(requiredPermissions())
+                    }
+                },
+            )
+        }
+
+        Text(
+            text = "仅用于你本人发起的电话。V0 不会自动按键，只给出建议。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SetupPanel(
+    phone: String,
+    onPhoneChange: (String) -> Unit,
+    goalsText: String,
+    onGoalsChange: (String) -> Unit,
+    baseUrl: String,
+    onBaseUrlChange: (String) -> Unit,
+    permissionsOk: Boolean,
+    onRequestPermissions: () -> Unit,
+    onStart: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            OutlinedTextField(
+                value = phone,
+                onValueChange = onPhoneChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("对方号码") },
+                placeholder = { Text("例如 10086") },
+                singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = KeyboardType.Phone,
+                ),
+            )
+            OutlinedTextField(
+                value = goalsText,
+                onValueChange = onGoalsChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("通话目标") },
+                placeholder = { Text("查话费 → 转人工") },
+                supportingText = { Text("多个目标用 → 或换行分隔；转人工必须放在最后") },
+                minLines = 2,
+            )
+            OutlinedTextField(
+                value = baseUrl,
+                onValueChange = onBaseUrlChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("决策端地址") },
+                placeholder = { Text("http://192.168.1.100:8765") },
+                supportingText = { Text("手机和电脑需在同一 Wi-Fi；bridge 用 --host 0.0.0.0 启动") },
+                singleLine = true,
+            )
+
+            if (!permissionsOk) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "还需要电话和麦克风权限",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "用于拨号、免提收音和显示通话通知。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = onRequestPermissions) {
+                            Text("立即授予")
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = onStart,
+                enabled = phone.isNotBlank() &&
+                    goalsText.isNotBlank() &&
+                    baseUrl.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+            ) {
+                Text("开始通话")
+            }
+            Text(
+                text = "流程：拨号 → 打开免提 → 识别 IVR 播报 → 在通知/界面提示按键。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionPanel(
+    state: SessionBus.State,
+    manualText: String,
+    onManualTextChange: (String) -> Unit,
+    onSendText: () -> Unit,
+    onStop: () -> Unit,
+    onBackToSetup: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (state.done) "已完成" else "通话进行中",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = state.status,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (state.callId != null) {
+                Text(
+                    text = "会话 ${state.callId.take(8)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (state.actionHint.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "建议操作",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    Text(
+                        text = state.actionHint,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+
+        if (state.goalStatus.isNotBlank()) {
+            InfoCard(title = "目标状态", body = state.goalStatus)
+        }
+        if (state.progress.isNotBlank()) {
+            InfoCard(title = "进度", body = state.progress)
+        }
+        if (state.result.isNotBlank()) {
+            InfoCard(title = "获取到的结果", body = state.result)
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "识别到的播报",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = state.transcript.ifBlank { "（还没有识别到内容）" },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (state.running) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = manualText,
+                    onValueChange = onManualTextChange,
+                    modifier = Modifier.weight(1f),
+                    label = { Text("手动输入 IVR 播报") },
+                    placeholder = { Text("识别不准时在这里输入") },
+                    minLines = 1,
+                    maxLines = 3,
+                )
+                Button(
+                    onClick = onSendText,
+                    enabled = manualText.isNotBlank(),
+                    modifier = Modifier.height(56.dp),
+                ) {
+                    Text("发送")
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (state.running) {
+                Button(
+                    onClick = onStop,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("停止监听")
+                }
+            } else {
+                Button(
+                    onClick = onBackToSetup,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("开始新的通话")
+                }
+            }
+        }
+
+        Text(
+            text = "提示：请保持免提开启。真人接通后请直接接管通话。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun InfoCard(title: String, body: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+private fun requiredPermissions(): Array<String> = buildList {
+    add(Manifest.permission.CALL_PHONE)
+    add(Manifest.permission.RECORD_AUDIO)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+}.toTypedArray()
+
+private fun hasCallPermissions(context: Context): Boolean =
+    requiredPermissions().all { permission ->
+        ContextCompat.checkSelfPermission(context, permission) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+private fun splitGoals(text: String): List<String> =
+    text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+private fun beginCall(context: Context, phone: String, goalsText: String, baseUrl: String) {
+    val goals = splitGoals(goalsText)
+    if (phone.isBlank() || goals.isEmpty() || baseUrl.isBlank()) return
+    val intent = Intent(context, CallSessionService::class.java).apply {
+        action = CallSessionService.ACTION_START
+        putExtra(CallSessionService.EXTRA_BASE_URL, baseUrl.trim())
+        putStringArrayListExtra(CallSessionService.EXTRA_GOALS, ArrayList(goals))
+    }
+    ContextCompat.startForegroundService(context, intent)
+    runCatching { CallController.placeCall(context, phone) }
+        .onFailure { error ->
+            SessionBus.update {
+                it.copy(running = false, status = "拨号失败：${error.message}")
+            }
+            context.startService(
+                Intent(context, CallSessionService::class.java)
+                    .setAction(CallSessionService.ACTION_STOP)
+            )
+        }
+}
+
+private fun sendManualText(context: Context, text: String) {
+    val intent = Intent(context, CallSessionService::class.java).apply {
+        action = CallSessionService.ACTION_TEXT
+        putExtra(CallSessionService.EXTRA_TEXT, text)
+    }
+    runCatching { context.startService(intent) }
+}
+
+private fun stopSession(context: Context) {
+    runCatching {
+        context.startService(
+            Intent(context, CallSessionService::class.java)
+                .setAction(CallSessionService.ACTION_STOP)
+        )
+    }
+}

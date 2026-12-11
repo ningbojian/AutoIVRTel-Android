@@ -1,0 +1,14 @@
+AutoIVRTel-Android
+Copyright 2026 ningbojian
+
+This project's initial call-automation architecture was informed by
+FlashPhone (https://github.com/ningbojian/FlashPhone), a fork of Mika
+(https://github.com/wangzan101/mika) by wangzan101. Both are licensed
+under the Apache License, Version 2.0.
+
+No application source code from those projects is included in this
+repository. The Gradle wrapper and project scaffolding follow the
+standard Android/Gradle layout.
+
+AutoIVRTel-Android is licensed under the Apache License, Version 2.0.
+See LICENSE for the full text.
