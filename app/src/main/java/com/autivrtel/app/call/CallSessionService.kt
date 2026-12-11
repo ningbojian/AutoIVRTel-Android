@@ -79,6 +79,8 @@ class CallSessionService : Service() {
 
             ACTION_STOP -> stopSession("已停止监听（通话可能仍在进行）")
 
+            ACTION_HUMAN -> markHuman()
+
             ACTION_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT)
                 // Ignore text while the session is still being created.
@@ -140,6 +142,18 @@ class CallSessionService : Service() {
             pushMutex.withLock {
                 val id = callId ?: return@withLock
                 runCatching { bridge.pushPrompt(baseUrl, id, text) }
+                    .onSuccess { response -> applyResponse(response) }
+                    .onFailure { updateStatus("决策端请求失败：${it.message}") }
+            }
+        }
+    }
+
+    private fun markHuman() {
+        val id = callId ?: return
+        SessionBus.update { it.copy(status = "已标记人工接通，通知决策端…") }
+        scope.launch {
+            pushMutex.withLock {
+                runCatching { bridge.pushHuman(baseUrl, id) }
                     .onSuccess { response -> applyResponse(response) }
                     .onFailure { updateStatus("决策端请求失败：${it.message}") }
             }
@@ -292,6 +306,7 @@ class CallSessionService : Service() {
     companion object {
         const val ACTION_START = "com.autivrtel.app.action.START"
         const val ACTION_STOP = "com.autivrtel.app.action.STOP"
+        const val ACTION_HUMAN = "com.autivrtel.app.action.HUMAN"
         const val ACTION_TEXT = "com.autivrtel.app.action.TEXT"
         const val EXTRA_BASE_URL = "base_url"
         const val EXTRA_GOALS = "goals"

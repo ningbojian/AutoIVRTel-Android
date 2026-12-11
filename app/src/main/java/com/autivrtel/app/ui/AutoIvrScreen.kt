@@ -24,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -108,6 +109,7 @@ fun AutoIvrScreen() {
                     }
                 },
                 onStop = { stopSession(context) },
+                onMarkHuman = { markHuman(context) },
                 onBackToSetup = {
                     SessionBus.clear()
                     manualText = ""
@@ -253,6 +255,7 @@ private fun SessionPanel(
     onManualTextChange: (String) -> Unit,
     onSendText: () -> Unit,
     onStop: () -> Unit,
+    onMarkHuman: () -> Unit,
     onBackToSetup: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -369,6 +372,12 @@ private fun SessionPanel(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (state.running) {
+                OutlinedButton(
+                    onClick = onMarkHuman,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("已接通人工")
+                }
                 Button(
                     onClick = onStop,
                     modifier = Modifier.weight(1f),
@@ -390,7 +399,7 @@ private fun SessionPanel(
         }
 
         Text(
-            text = "提示：请保持免提开启。真人接通后请直接接管通话。",
+            text = "提示：请保持免提开启。真人说话后点「已接通人工」，决策端会结束转人工目标。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -473,6 +482,15 @@ private fun stopSession(context: Context) {
         context.startService(
             Intent(context, CallSessionService::class.java)
                 .setAction(CallSessionService.ACTION_STOP)
+        )
+    }
+}
+
+private fun markHuman(context: Context) {
+    runCatching {
+        context.startService(
+            Intent(context, CallSessionService::class.java)
+                .setAction(CallSessionService.ACTION_HUMAN)
         )
     }
 }

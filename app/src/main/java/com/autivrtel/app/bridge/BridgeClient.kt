@@ -56,9 +56,20 @@ class BridgeClient(
         }
 
     suspend fun pushPrompt(baseUrl: String, callId: String, text: String): BridgeResponse =
+        pushEvent(baseUrl, callId, "prompt", text)
+
+    suspend fun pushHuman(baseUrl: String, callId: String): BridgeResponse =
+        pushEvent(baseUrl, callId, "human", "用户确认已接通人工")
+
+    suspend fun pushEvent(
+        baseUrl: String,
+        callId: String,
+        type: String,
+        text: String = "",
+    ): BridgeResponse =
         withContext(Dispatchers.IO) {
             val payload = JSONObject()
-                .put("type", "prompt")
+                .put("type", type)
                 .put("text", text)
             parse(post("${baseUrl.trimEnd('/')}/calls/$callId/events", payload.toString()))
         }
