@@ -150,7 +150,7 @@ class CallSessionService : Service() {
         val hint = actionHint(response)
         val progressText = response.progress?.summary.orEmpty()
         val goalStatus = response.progress?.goals
-            ?.joinToString("；") { "${it.description}=${it.status}" }
+            ?.joinToString("；") { "${it.description}=${statusLabel(it.status)}" }
             .orEmpty()
         val result = response.summaryText ?: response.progress?.result.orEmpty()
         SessionBus.update { state ->
@@ -181,11 +181,22 @@ class CallSessionService : Service() {
             "speak" -> "请说：${action.value}"
             "request_human" -> "正在请求转人工"
             "wait" -> "请等待"
-            "report" -> "已获取当前结果，继续下一项目标"
-            "handoff" -> "真人已接通，请接管"
+            "report" -> if (response.done) "已获取结果" else "已获取当前结果，继续下一项目标"
+            "handoff" -> if (action.reason.contains("verification") || action.reason.contains("核验")) {
+                "需要身份核验，请立即接管"
+            } else {
+                "真人已接通，请接管"
+            }
             "end_call" -> "通话已结束"
             else -> action.reason.ifBlank { action.type }
         }
+    }
+
+    private fun statusLabel(status: String): String = when (status) {
+        "reached" -> "已完成"
+        "unresolved" -> "未完成"
+        "pending" -> "待处理"
+        else -> status
     }
 
     private fun updateStatus(status: String) {
