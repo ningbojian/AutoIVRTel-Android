@@ -1,18 +1,11 @@
 package com.autivrtel.app.call
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
-import com.autivrtel.app.MainActivity
 import com.autivrtel.app.bridge.BridgeClient
 import com.autivrtel.app.bridge.BridgeResponse
 import com.autivrtel.app.session.SessionBus
@@ -43,7 +36,7 @@ class CallSessionService : Service() {
     override fun onCreate() {
         super.onCreate()
         speech = SpeechListener(this)
-        createNotificationChannel()
+        CallFeedback.ensureChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -56,7 +49,11 @@ class CallSessionService : Service() {
                     .orEmpty()
                 if (requestedUrl.isBlank() || goals.isEmpty()) {
                     SessionBus.update {
-                        it.copy(running = false, status = "缺少 bridge 地址或目标")
+                        it.copy(
+                            running = false,
+                            status = "缺少 bridge 地址或目标",
+                            lastError = "缺少 bridge 地址或目标",
+                        )
                     }
                     stopSelf()
                     return START_NOT_STICKY
@@ -69,7 +66,11 @@ class CallSessionService : Service() {
                 }.isSuccess
                 if (!started) {
                     SessionBus.update {
-                        it.copy(running = false, status = "无法启动前台服务，请检查权限")
+                        it.copy(
+                            running = false,
+                            status = "无法启动前台服务，请检查权限",
+                            lastError = "无法启动前台服务，请检查权限",
+                        )
                     }
                     stopSelf()
                     return START_NOT_STICKY
@@ -111,12 +112,17 @@ class CallSessionService : Service() {
                     SessionBus.update {
                         it.copy(callId = id, status = "已连接决策端，等待 IVR 播报…")
                     }
-                    updateNotification("已连接决策端，等待 IVR 播报…")
+                    CallFeedback.updateOngoing(
+                        this@CallSessionService,
+                        "已连接决策端，等待 IVR 播报…",
+                    )
                     startListening()
                 }
                 .onFailure { error ->
                     val message = "Bridge 连接失败：${error.message ?: error.javaClass.simpleName}"
-                    SessionBus.update { it.copy(running = false, status = message) }
+                    SessionBus.update {
+                        it.copy(running = false, status = message, lastError = message)
+                    }
                     stopSession(message)
                 }
         }
@@ -161,61 +167,13 @@ class CallSessionService : Service() {
     }
 
     private fun applyResponse(response: BridgeResponse) {
-        val hint = actionHint(response)
-        val progressText = response.progress?.summary.orEmpty()
-        val goalStatus = response.progress?.goals
-            ?.joinToString("；") { "${it.description}=${statusLabel(it.status)}" }
-            .orEmpty()
-        val result = response.summaryText ?: response.progress?.result.orEmpty()
-        SessionBus.update { state ->
-            state.copy(
-                progress = progressText.ifBlank { state.progress },
-                goalStatus = goalStatus.ifBlank { state.goalStatus },
-                actionHint = hint,
-                result = result.ifBlank { state.result },
-                done = response.done,
-                status = if (response.done) "已完成" else "监听中…",
-            )
-        }
-        if (response.done) {
-            val finalText = result.ifBlank { progressText }.ifBlank { "通话目标已结束" }
-            postFinalNotification(finalText)
-            stopSession(null)
-        } else {
-            updateNotification(
-                hint.ifBlank { progressText }.ifBlank { "正在监听 IVR" }
-            )
-        }
-    }
-
-    private fun actionHint(response: BridgeResponse): String {
-        val action = response.action ?: return ""
-        return when (action.type) {
-            "dtmf" -> "请按 ${action.value}"
-            "speak" -> "请说：${action.value}"
-            "request_human" -> "正在请求转人工"
-            "wait" -> "请等待"
-            "report" -> if (response.done) "已获取结果" else "已获取当前结果，继续下一项目标"
-            "handoff" -> if (action.reason.contains("verification") || action.reason.contains("核验")) {
-                "需要身份核验，请立即接管"
-            } else {
-                "真人已接通，请接管"
-            }
-            "end_call" -> "通话已结束"
-            else -> action.reason.ifBlank { action.type }
-        }
-    }
-
-    private fun statusLabel(status: String): String = when (status) {
-        "reached" -> "已完成"
-        "unresolved" -> "未完成"
-        "pending" -> "待处理"
-        else -> status
+        val done = CallFeedback.apply(this, response)
+        if (done) stopSession(null)
     }
 
     private fun updateStatus(status: String) {
         SessionBus.update { it.copy(status = status) }
-        updateNotification(status)
+        CallFeedback.updateOngoing(this, status)
     }
 
     private fun stopSession(message: String?) {
@@ -236,71 +194,12 @@ class CallSessionService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(text), type)
-    }
-
-    private fun updateNotification(text: String) {
-        runCatching {
-            NotificationManagerCompat.from(this)
-                .notify(NOTIFICATION_ID, buildNotification(text))
-        }
-    }
-
-    private fun postFinalNotification(text: String) {
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("AutoIVRTel 已完成")
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(openAppIntent())
-            .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .build()
-        runCatching {
-            NotificationManagerCompat.from(this).notify(FINAL_NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("AutoIVRTel 通话助手")
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(openAppIntent())
-            .addAction(0, "停止监听", stopIntent())
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
-    private fun openAppIntent(): PendingIntent =
-        PendingIntent.getActivity(
+        ServiceCompat.startForeground(
             this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            CallFeedback.NOTIFICATION_ID,
+            CallFeedback.ongoingNotification(this, text),
+            type,
         )
-
-    private fun stopIntent(): PendingIntent =
-        PendingIntent.getService(
-            this,
-            1,
-            Intent(this, CallSessionService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-    private fun createNotificationChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "通话助手",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "显示 AutoIVRTel 的 IVR 导航进度和按键提示"
-            setShowBadge(false)
-        }
-        getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(channel)
     }
 
     companion object {
@@ -311,9 +210,5 @@ class CallSessionService : Service() {
         const val EXTRA_BASE_URL = "base_url"
         const val EXTRA_GOALS = "goals"
         const val EXTRA_TEXT = "text"
-
-        private const val CHANNEL_ID = "call_session"
-        private const val NOTIFICATION_ID = 1001
-        private const val FINAL_NOTIFICATION_ID = 1002
     }
 }

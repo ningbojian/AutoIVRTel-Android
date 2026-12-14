@@ -9,13 +9,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -30,10 +29,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,17 +47,27 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.autivrtel.app.call.CallController
 import com.autivrtel.app.call.CallSessionService
+import com.autivrtel.app.mock.MockCallSession
+import com.autivrtel.app.mock.MockScenario
+import com.autivrtel.app.mock.MockScenarios
 import com.autivrtel.app.session.SessionBus
 
 /**
  * V0 copilot screen: the user places the call, the app listens to the IVR
  * through the microphone and tells the user which key to press. It never
- * sends DTMF on its own yet.
+ * sends DTMF on its own yet. A mock mode runs built-in IVR scripts through
+ * the same bridge for testing without dialing.
  */
 @Composable
 fun AutoIvrScreen() {
     val context = LocalContext.current
     val state by SessionBus.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    val mockSession = remember { MockCallSession(context.applicationContext, scope) }
+
+    DisposableEffect(Unit) {
+        onDispose { mockSession.stop("模拟通话已结束") }
+    }
 
     var phone by rememberSaveable { mutableStateOf("") }
     var goalsText by rememberSaveable { mutableStateOf("查话费 → 转人工") }
@@ -108,9 +119,13 @@ fun AutoIvrScreen() {
                         manualText = ""
                     }
                 },
-                onStop = { stopSession(context) },
+                onKey = { digit -> mockSession.pressKey(digit) },
+                onStop = {
+                    if (state.isMock) mockSession.stop() else stopSession(context)
+                },
                 onMarkHuman = { markHuman(context) },
                 onBackToSetup = {
+                    mockSession.stop()
                     SessionBus.clear()
                     manualText = ""
                 },
@@ -124,6 +139,7 @@ fun AutoIvrScreen() {
                 baseUrl = baseUrl,
                 onBaseUrlChange = { baseUrl = it },
                 permissionsOk = permissionsOk,
+                lastError = state.lastError,
                 onRequestPermissions = { permissionLauncher.launch(requiredPermissions()) },
                 onStart = {
                     val cleanPhone = phone.trim()
@@ -136,6 +152,12 @@ fun AutoIvrScreen() {
                     } else {
                         pendingStart = true
                         permissionLauncher.launch(requiredPermissions())
+                    }
+                },
+                onStartMock = { scenario ->
+                    val cleanUrl = baseUrl.trim()
+                    if (cleanUrl.isNotEmpty()) {
+                        mockSession.start(cleanUrl, scenario)
                     }
                 },
             )
@@ -158,8 +180,10 @@ private fun SetupPanel(
     baseUrl: String,
     onBaseUrlChange: (String) -> Unit,
     permissionsOk: Boolean,
+    lastError: String,
     onRequestPermissions: () -> Unit,
     onStart: () -> Unit,
+    onStartMock: (MockScenario) -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -171,6 +195,30 @@ private fun SetupPanel(
             modifier = Modifier.padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (lastError.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "上次启动失败",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = lastError,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = phone,
                 onValueChange = onPhoneChange,
@@ -244,6 +292,41 @@ private fun SetupPanel(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            Text(
+                text = "模拟通话（不拨号）",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "用内置 IVR 脚本测试真机界面、通知和 bridge 决策；不需要电话权限。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockScenarios.all.forEach { scenario ->
+                OutlinedButton(
+                    onClick = { onStartMock(scenario) },
+                    enabled = baseUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.Start,
+                    ) {
+                        Text(
+                            text = scenario.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = scenario.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -254,6 +337,7 @@ private fun SessionPanel(
     manualText: String,
     onManualTextChange: (String) -> Unit,
     onSendText: () -> Unit,
+    onKey: (String) -> Unit,
     onStop: () -> Unit,
     onMarkHuman: () -> Unit,
     onBackToSetup: () -> Unit,
@@ -265,10 +349,21 @@ private fun SessionPanel(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (state.done) "已完成" else "通话进行中",
+                    text = when {
+                        state.done -> "已完成"
+                        state.isMock -> "模拟通话进行中"
+                        else -> "通话进行中"
+                    },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
+                if (state.isMock && state.mockScenario.isNotBlank()) {
+                    Text(
+                        text = "场景：${state.mockScenario}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Text(
                     text = state.status,
                     style = MaterialTheme.typography.bodyMedium,
@@ -329,12 +424,14 @@ private fun SessionPanel(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "识别到的播报",
+                    text = if (state.isMock) "模拟播报记录" else "识别到的播报",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = state.transcript.ifBlank { "（还没有识别到内容）" },
+                    text = state.transcript.ifBlank {
+                        if (state.isMock) "（还没有模拟播报）" else "（还没有识别到内容）"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 8,
                     overflow = TextOverflow.Ellipsis,
@@ -342,7 +439,16 @@ private fun SessionPanel(
             }
         }
 
-        if (state.running) {
+        if (state.running && state.isMock) {
+            Text(
+                text = "模拟按键（等同于在真实通话界面按键）",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockKeypad(onKey = onKey)
+        }
+
+        if (state.running && !state.isMock) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Bottom,
@@ -372,11 +478,13 @@ private fun SessionPanel(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (state.running) {
-                OutlinedButton(
-                    onClick = onMarkHuman,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("已接通人工")
+                if (!state.isMock) {
+                    OutlinedButton(
+                        onClick = onMarkHuman,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("已接通人工")
+                    }
                 }
                 Button(
                     onClick = onStop,
@@ -386,7 +494,7 @@ private fun SessionPanel(
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
                 ) {
-                    Text("停止监听")
+                    Text(if (state.isMock) "停止模拟" else "停止监听")
                 }
             } else {
                 Button(
@@ -399,10 +507,47 @@ private fun SessionPanel(
         }
 
         Text(
-            text = "提示：请保持免提开启。真人说话后点「已接通人工」，决策端会结束转人工目标。",
+            text = if (state.isMock) {
+                "提示：模拟通话不拨号，也不会用麦克风；按上方提示点按键。模拟真人会自动发送 human 事件。"
+            } else {
+                "提示：请保持免提开启。真人说话后点「已接通人工」，决策端会结束转人工目标。"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+private fun MockKeypad(onKey: (String) -> Unit) {
+    val rows = listOf(
+        listOf("1", "2", "3"),
+        listOf("4", "5", "6"),
+        listOf("7", "8", "9"),
+        listOf("*", "0", "#"),
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rows.forEach { row ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                row.forEach { key ->
+                    OutlinedButton(
+                        onClick = { onKey(key) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text(
+                            text = key,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -459,8 +604,9 @@ private fun beginCall(context: Context, phone: String, goalsText: String, baseUr
     ContextCompat.startForegroundService(context, intent)
     runCatching { CallController.placeCall(context, phone) }
         .onFailure { error ->
+            val message = "拨号失败：${error.message}"
             SessionBus.update {
-                it.copy(running = false, status = "拨号失败：${error.message}")
+                it.copy(running = false, status = message, lastError = message)
             }
             context.startService(
                 Intent(context, CallSessionService::class.java)

@@ -14,6 +14,9 @@ object SessionBus {
         val result: String = "",
         val done: Boolean = false,
         val callId: String? = null,
+        val isMock: Boolean = false,
+        val mockScenario: String = "",
+        val lastError: String = "",
     )
 
     val state = MutableStateFlow(State())
