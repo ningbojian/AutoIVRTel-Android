@@ -45,12 +45,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.autivrtel.app.bridge.BridgeClient
+import com.autivrtel.app.bridge.IntakeOption
 import com.autivrtel.app.call.CallController
 import com.autivrtel.app.call.CallSessionService
 import com.autivrtel.app.mock.MockCallSession
 import com.autivrtel.app.mock.MockScenario
 import com.autivrtel.app.mock.MockScenarios
 import com.autivrtel.app.session.SessionBus
+import com.autivrtel.app.speech.SpeechListener
+import com.autivrtel.app.speech.TtsSpeaker
+import kotlinx.coroutines.launch
 
 /**
  * V0 copilot screen: the user places the call, the app listens to the IVR
@@ -64,9 +69,16 @@ fun AutoIvrScreen() {
     val state by SessionBus.state.collectAsState()
     val scope = rememberCoroutineScope()
     val mockSession = remember { MockCallSession(context.applicationContext, scope) }
+    val bridge = remember { BridgeClient() }
+    val tts = remember { TtsSpeaker(context.applicationContext) }
+    val speech = remember { SpeechListener(context.applicationContext) }
 
     DisposableEffect(Unit) {
-        onDispose { mockSession.stop("模拟通话已结束") }
+        onDispose {
+            speech.stop()
+            tts.shutdown()
+            mockSession.stop("模拟通话已结束")
+        }
     }
 
     var phone by rememberSaveable { mutableStateOf("") }
@@ -76,6 +88,93 @@ fun AutoIvrScreen() {
     var permissionsOk by remember { mutableStateOf(hasCallPermissions(context)) }
     var pendingStart by remember { mutableStateOf(false) }
     var pendingVoiceScenario by remember { mutableStateOf<MockScenario?>(null) }
+    var intakeState by remember { mutableStateOf(IntakeUiState()) }
+    var pendingIntakeListen by remember { mutableStateOf(false) }
+
+    val submitIntake: (String) -> Unit = { raw ->
+        val text = raw.trim()
+        val cleanUrl = baseUrl.trim()
+        val currentIntakeId = intakeState.intakeId
+        when {
+            text.isEmpty() || intakeState.loading -> Unit
+            cleanUrl.isEmpty() -> {
+                intakeState = intakeState.copy(error = "请先填写决策端地址")
+            }
+            else -> {
+                speech.stop()
+                tts.stop()
+                intakeState = intakeState.copy(
+                    loading = true,
+                    listening = false,
+                    input = text,
+                    status = "正在理解…",
+                    error = "",
+                )
+                scope.launch {
+                    try {
+                        val response = bridge.intake(cleanUrl, text, currentIntakeId)
+                        goalsText = if (response.ready) {
+                            response.goals.joinToString("\n")
+                        } else {
+                            ""
+                        }
+                        intakeState = intakeState.copy(
+                            intakeId = response.intakeId,
+                            loading = false,
+                            listening = false,
+                            reply = response.reply,
+                            options = response.options,
+                            summary = response.summary,
+                            goals = response.goals,
+                            ready = response.ready,
+                            status = if (response.ready) "目标已明确" else "请回答或选择",
+                            error = "",
+                        )
+                        tts.speak(response.reply)
+                    } catch (error: Exception) {
+                        intakeState = intakeState.copy(
+                            loading = false,
+                            listening = false,
+                            status = "",
+                            error = "语音助手请求失败：${error.message ?: "未知错误"}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val beginIntakeSpeech: () -> Unit = {
+        val cleanUrl = baseUrl.trim()
+        when {
+            cleanUrl.isEmpty() -> {
+                intakeState = intakeState.copy(error = "请先填写决策端地址")
+            }
+            intakeState.loading -> Unit
+            else -> {
+                tts.stop()
+                intakeState = intakeState.copy(
+                    listening = true,
+                    status = "正在听…",
+                    error = "",
+                )
+                speech.start(
+                    onText = { heard ->
+                        intakeState = intakeState.copy(listening = false)
+                        speech.stop()
+                        submitIntake(heard)
+                    },
+                    onStatus = { status ->
+                        intakeState = intakeState.copy(
+                            status = status,
+                            listening = status.startsWith("正在听"),
+                        )
+                    },
+                    onReady = { intakeState = intakeState.copy(listening = true) },
+                )
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -103,6 +202,36 @@ fun AutoIvrScreen() {
         }
     }
 
+    val intakePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        if (pendingIntakeListen) {
+            pendingIntakeListen = false
+            if (hasAudioPermission(context)) {
+                beginIntakeSpeech()
+            } else {
+                intakeState = intakeState.copy(
+                    error = "需要麦克风权限才能语音输入",
+                )
+            }
+        }
+    }
+
+    val onIntakeMic: () -> Unit = {
+        when {
+            intakeState.loading -> Unit
+            intakeState.listening -> {
+                speech.stop()
+                intakeState = intakeState.copy(listening = false, status = "已停止")
+            }
+            hasAudioPermission(context) -> beginIntakeSpeech()
+            else -> {
+                pendingIntakeListen = true
+                intakePermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            }
+        }
+    }
+
     val sessionVisible = state.running || state.callId != null
 
     Column(
@@ -119,7 +248,7 @@ fun AutoIvrScreen() {
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "帮你听 IVR、提示按键、盯到人工或结果出来再叫你。",
+                text = "说出你要办的事，自动识别意图并生成通话目标。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -155,6 +284,11 @@ fun AutoIvrScreen() {
                 onGoalsChange = { goalsText = it },
                 baseUrl = baseUrl,
                 onBaseUrlChange = { baseUrl = it },
+                intakeState = intakeState,
+                onIntakeInputChange = { intakeState = intakeState.copy(input = it) },
+                onIntakeSend = { submitIntake(intakeState.input) },
+                onIntakeMic = onIntakeMic,
+                onIntakeOption = { option -> submitIntake(option.value) },
                 permissionsOk = permissionsOk,
                 lastError = state.lastError,
                 onRequestPermissions = { permissionLauncher.launch(requiredPermissions()) },
@@ -164,6 +298,9 @@ fun AutoIvrScreen() {
                     if (cleanPhone.isEmpty() || cleanGoals.isEmpty() || baseUrl.isBlank()) {
                         return@SetupPanel
                     }
+                    speech.stop()
+                    tts.stop()
+                    intakeState = intakeState.copy(listening = false)
                     if (permissionsOk) {
                         beginCall(context, phone, goalsText, baseUrl)
                     } else {
@@ -174,12 +311,18 @@ fun AutoIvrScreen() {
                 onStartMock = { scenario ->
                     val cleanUrl = baseUrl.trim()
                     if (cleanUrl.isNotEmpty()) {
+                        speech.stop()
+                        tts.stop()
+                        intakeState = intakeState.copy(listening = false)
                         mockSession.start(cleanUrl, scenario)
                     }
                 },
                 onStartVoiceMock = { scenario ->
                     val cleanUrl = baseUrl.trim()
                     if (cleanUrl.isNotEmpty()) {
+                        speech.stop()
+                        tts.stop()
+                        intakeState = intakeState.copy(listening = false)
                         if (hasAudioPermission(context)) {
                             mockSession.start(cleanUrl, scenario, voice = true)
                         } else {
@@ -199,6 +342,135 @@ fun AutoIvrScreen() {
     }
 }
 
+private data class IntakeUiState(
+    val intakeId: String? = null,
+    val loading: Boolean = false,
+    val listening: Boolean = false,
+    val input: String = "",
+    val reply: String = "",
+    val options: List<IntakeOption> = emptyList(),
+    val summary: String = "",
+    val goals: List<String> = emptyList(),
+    val status: String = "",
+    val error: String = "",
+    val ready: Boolean = false,
+)
+
+@Composable
+private fun IntakeSection(
+    state: IntakeUiState,
+    onInputChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onMic: () -> Unit,
+    onOption: (IntakeOption) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "语音助手",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = "说出你要办的事，例如「查话费」「查流量」「转人工」；需要时会追问，也可以点选项回答。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state.reply.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = state.reply,
+                    modifier = Modifier.padding(14.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        if (state.options.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.options.forEach { option ->
+                    OutlinedButton(
+                        onClick = { onOption(option) },
+                        enabled = !state.loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(option.label)
+                    }
+                }
+            }
+        }
+        Button(
+            onClick = onMic,
+            enabled = !state.loading,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+        ) {
+            Text(if (state.listening) "正在听…（点此停止）" else "点我说话")
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = state.input,
+                onValueChange = onInputChange,
+                modifier = Modifier.weight(1f),
+                label = { Text("也可以打字") },
+                placeholder = { Text("例如：帮我查上个月账单") },
+                singleLine = true,
+            )
+            Button(
+                onClick = onSend,
+                enabled = state.input.isNotBlank() && !state.loading,
+                modifier = Modifier.height(56.dp),
+            ) {
+                Text("发送")
+            }
+        }
+        if (state.status.isNotBlank()) {
+            Text(
+                text = state.status,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (state.ready && state.summary.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "已理解：${state.summary}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "目标已填入下方，填写对方号码后即可开始通话。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+        if (state.error.isNotBlank()) {
+            Text(
+                text = state.error,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
 @Composable
 private fun SetupPanel(
     phone: String,
@@ -207,6 +479,11 @@ private fun SetupPanel(
     onGoalsChange: (String) -> Unit,
     baseUrl: String,
     onBaseUrlChange: (String) -> Unit,
+    intakeState: IntakeUiState,
+    onIntakeInputChange: (String) -> Unit,
+    onIntakeSend: () -> Unit,
+    onIntakeMic: () -> Unit,
+    onIntakeOption: (IntakeOption) -> Unit,
     permissionsOk: Boolean,
     lastError: String,
     onRequestPermissions: () -> Unit,
@@ -247,6 +524,14 @@ private fun SetupPanel(
                     }
                 }
             }
+
+            IntakeSection(
+                state = intakeState,
+                onInputChange = onIntakeInputChange,
+                onSend = onIntakeSend,
+                onMic = onIntakeMic,
+                onOption = onIntakeOption,
+            )
 
             OutlinedTextField(
                 value = phone,

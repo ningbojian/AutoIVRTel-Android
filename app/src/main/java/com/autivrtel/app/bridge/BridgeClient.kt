@@ -40,6 +40,26 @@ data class BridgeResponse(
     val summaryText: String?,
 )
 
+data class IntakeOption(
+    val value: String,
+    val label: String,
+)
+
+data class IntakeReply(
+    val intakeId: String,
+    val reply: String,
+    val options: List<IntakeOption>,
+    val intents: List<String>,
+    val goals: List<String>,
+    val filledSlots: Map<String, String>,
+    val missingSlots: List<String>,
+    val ready: Boolean,
+    val risk: String,
+    val requiresConfirmation: Boolean,
+    val expectedFields: List<String>,
+    val summary: String,
+)
+
 class BridgeClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -53,6 +73,18 @@ class BridgeClient(
             JSONObject(body)
                 .stringOrNull("call_id")
                 ?: throw IOException("bridge did not return call_id")
+        }
+
+    suspend fun intake(
+        baseUrl: String,
+        text: String,
+        intakeId: String? = null,
+    ): IntakeReply =
+        withContext(Dispatchers.IO) {
+            val payload = JSONObject().put("text", text)
+            if (!intakeId.isNullOrBlank()) payload.put("intake_id", intakeId)
+            val body = post("${baseUrl.trimEnd('/')}/intake", payload.toString())
+            parseIntake(JSONObject(body))
         }
 
     suspend fun pushPrompt(baseUrl: String, callId: String, text: String): BridgeResponse =
@@ -86,6 +118,40 @@ class BridgeClient(
             }
             return text
         }
+    }
+
+    private fun parseIntake(root: JSONObject): IntakeReply {
+        val options = root.optJSONArray("options")?.let { array ->
+            (0 until array.length()).map { index ->
+                val option = array.getJSONObject(index)
+                IntakeOption(
+                    value = option.optString("value"),
+                    label = option.optString("label"),
+                )
+            }
+        }.orEmpty()
+        fun stringList(key: String): List<String> {
+            val array = root.optJSONArray(key) ?: return emptyList()
+            return (0 until array.length()).map { array.optString(it) }
+        }
+        val filledSlots = mutableMapOf<String, String>()
+        root.optJSONObject("filled_slots")?.let { slots ->
+            slots.keys().forEach { key -> filledSlots[key] = slots.optString(key) }
+        }
+        return IntakeReply(
+            intakeId = root.optString("intake_id"),
+            reply = root.optString("reply"),
+            options = options,
+            intents = stringList("intents"),
+            goals = stringList("goals"),
+            filledSlots = filledSlots,
+            missingSlots = stringList("missing_slots"),
+            ready = root.optBoolean("ready"),
+            risk = root.optString("risk", "low"),
+            requiresConfirmation = root.optBoolean("requires_confirmation"),
+            expectedFields = stringList("expected_fields"),
+            summary = root.optString("summary"),
+        )
     }
 
     private fun parse(body: String): BridgeResponse {
