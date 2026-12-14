@@ -75,6 +75,7 @@ fun AutoIvrScreen() {
     var manualText by rememberSaveable { mutableStateOf("") }
     var permissionsOk by remember { mutableStateOf(hasCallPermissions(context)) }
     var pendingStart by remember { mutableStateOf(false) }
+    var pendingVoiceScenario by remember { mutableStateOf<MockScenario?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -83,6 +84,22 @@ fun AutoIvrScreen() {
         if (permissionsOk && pendingStart) {
             pendingStart = false
             beginCall(context, phone, goalsText, baseUrl)
+        }
+    }
+
+    val voicePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        permissionsOk = hasCallPermissions(context)
+        val scenario = pendingVoiceScenario
+        pendingVoiceScenario = null
+        if (scenario != null) {
+            if (hasAudioPermission(context)) {
+                mockSession.start(baseUrl.trim(), scenario, voice = true)
+            } else {
+                val message = "需要麦克风权限才能使用语音模拟"
+                SessionBus.update { it.copy(lastError = message) }
+            }
         }
     }
 
@@ -160,6 +177,17 @@ fun AutoIvrScreen() {
                         mockSession.start(cleanUrl, scenario)
                     }
                 },
+                onStartVoiceMock = { scenario ->
+                    val cleanUrl = baseUrl.trim()
+                    if (cleanUrl.isNotEmpty()) {
+                        if (hasAudioPermission(context)) {
+                            mockSession.start(cleanUrl, scenario, voice = true)
+                        } else {
+                            pendingVoiceScenario = scenario
+                            voicePermissionLauncher.launch(voiceMockPermissions())
+                        }
+                    }
+                },
             )
         }
 
@@ -184,6 +212,7 @@ private fun SetupPanel(
     onRequestPermissions: () -> Unit,
     onStart: () -> Unit,
     onStartMock: (MockScenario) -> Unit,
+    onStartVoiceMock: (MockScenario) -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -327,6 +356,31 @@ private fun SetupPanel(
                     }
                 }
             }
+
+            Text(
+                text = "语音模拟（TTS 播报 + 麦克风识别）",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "用系统 TTS 念出菜单，麦克风回听并交给系统语音识别，再发给 bridge；不拨号即可测真实语音链路和耗时。需要麦克风权限，请调大媒体音量并保持环境安静。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockScenarios.all.forEach { scenario ->
+                OutlinedButton(
+                    onClick = { onStartVoiceMock(scenario) },
+                    enabled = baseUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = "语音模拟：${scenario.title}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }
@@ -351,6 +405,7 @@ private fun SessionPanel(
                 Text(
                     text = when {
                         state.done -> "已完成"
+                        state.isMock && state.mockVoice -> "语音模拟进行中"
                         state.isMock -> "模拟通话进行中"
                         else -> "通话进行中"
                     },
@@ -359,7 +414,11 @@ private fun SessionPanel(
                 )
                 if (state.isMock && state.mockScenario.isNotBlank()) {
                     Text(
-                        text = "场景：${state.mockScenario}",
+                        text = if (state.mockVoice) {
+                            "场景（语音模拟）：${state.mockScenario}"
+                        } else {
+                            "场景：${state.mockScenario}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -412,6 +471,9 @@ private fun SessionPanel(
         if (state.result.isNotBlank()) {
             InfoCard(title = "获取到的结果", body = state.result)
         }
+        if (state.latency.isNotBlank()) {
+            InfoCard(title = "语音模拟耗时（最近一次）", body = state.latency)
+        }
 
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -424,13 +486,21 @@ private fun SessionPanel(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = if (state.isMock) "模拟播报记录" else "识别到的播报",
+                    text = when {
+                        state.mockVoice -> "语音模拟记录（TTS + 语音识别）"
+                        state.isMock -> "模拟播报记录"
+                        else -> "识别到的播报"
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
                     text = state.transcript.ifBlank {
-                        if (state.isMock) "（还没有模拟播报）" else "（还没有识别到内容）"
+                        when {
+                            state.mockVoice -> "（还没有语音模拟记录）"
+                            state.isMock -> "（还没有模拟播报）"
+                            else -> "（还没有识别到内容）"
+                        }
                     },
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 8,
@@ -441,7 +511,11 @@ private fun SessionPanel(
 
         if (state.running && state.isMock) {
             Text(
-                text = "模拟按键（等同于在真实通话界面按键）",
+                text = if (state.mockVoice) {
+                    "模拟按键（语音模拟中，按提示点按键）"
+                } else {
+                    "模拟按键（等同于在真实通话界面按键）"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -507,10 +581,13 @@ private fun SessionPanel(
         }
 
         Text(
-            text = if (state.isMock) {
-                "提示：模拟通话不拨号，也不会用麦克风；按上方提示点按键。模拟真人会自动发送 human 事件。"
-            } else {
-                "提示：请保持免提开启。真人说话后点「已接通人工」，决策端会结束转人工目标。"
+            text = when {
+                state.mockVoice ->
+                    "提示：语音模拟用系统 TTS 念出播报，再由麦克风 + 系统语音识别回听；请调大媒体音量、保持环境安静。识别失败会改用播报原文继续。"
+                state.isMock ->
+                    "提示：模拟通话不拨号，也不会用麦克风；按上方提示点按键。模拟真人会自动发送 human 事件。"
+                else ->
+                    "提示：请保持免提开启。真人说话后点「已接通人工」，决策端会结束转人工目标。"
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -589,6 +666,17 @@ private fun hasCallPermissions(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, permission) ==
             PackageManager.PERMISSION_GRANTED
     }
+
+private fun voiceMockPermissions(): Array<String> = buildList {
+    add(Manifest.permission.RECORD_AUDIO)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+}.toTypedArray()
+
+private fun hasAudioPermission(context: Context): Boolean =
+    ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
 
 private fun splitGoals(text: String): List<String> =
     text.lines().map { it.trim() }.filter { it.isNotEmpty() }

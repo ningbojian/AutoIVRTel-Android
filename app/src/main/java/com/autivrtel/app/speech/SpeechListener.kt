@@ -20,11 +20,17 @@ class SpeechListener(private val context: Context) {
     private var running = false
     private var onText: ((String) -> Unit)? = null
     private var onStatus: ((String) -> Unit)? = null
+    private var onReady: (() -> Unit)? = null
     private val restart = Runnable { startListening() }
 
-    fun start(onText: (String) -> Unit, onStatus: (String) -> Unit) {
+    fun start(
+        onText: (String) -> Unit,
+        onStatus: (String) -> Unit,
+        onReady: (() -> Unit)? = null,
+    ) {
         this.onText = onText
         this.onStatus = onStatus
+        this.onReady = onReady
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onStatus("此设备没有可用的语音识别服务")
             return
@@ -41,6 +47,7 @@ class SpeechListener(private val context: Context) {
     fun stop() {
         running = false
         handler.removeCallbacksAndMessages(null)
+        onReady = null
         recognizer?.cancel()
         recognizer?.destroy()
         recognizer = null
@@ -71,6 +78,7 @@ class SpeechListener(private val context: Context) {
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             onStatus?.invoke("正在听…")
+            onReady?.invoke()
         }
 
         override fun onBeginningOfSpeech() = Unit

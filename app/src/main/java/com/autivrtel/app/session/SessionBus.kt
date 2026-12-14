@@ -15,7 +15,9 @@ object SessionBus {
         val done: Boolean = false,
         val callId: String? = null,
         val isMock: Boolean = false,
+        val mockVoice: Boolean = false,
         val mockScenario: String = "",
+        val latency: String = "",
         val lastError: String = "",
     )
 
